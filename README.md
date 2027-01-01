@@ -47,6 +47,25 @@ Run the Streamlit app with the following command:
 streamlit run main.py
 ```
 
+### Optional query and table models
+
+Without extra configuration, EMUSE uses Gemini 2.5 Flash with the sidebar key or `GOOGLE_API_KEY`. To use an HTTPS Chat Completions service, set these variables on the Streamlit server before starting the app:
+
+```sh
+export LLM_PROVIDER=openai-compatible
+export LLM_BASE_URL=https://example.org/v1
+export LLM_MODEL=search-model
+export LLM_TABLE_MODEL=table-model
+```
+
+Set `LLM_API_KEY` separately in the server environment. Replace the example values with your service's API root and model IDs. EMUSE appends `/chat/completions`. The sidebar Gemini key is never used for this route. Omit `LLM_TABLE_MODEL` to reuse the search model.
+
+- Query expansion sends normalized text. Successful expansions for the same normalized query and route are cached for up to an hour. Turn off expansion to use local synonyms alone.
+- Asking about a table sends the question, recent conversation and up to 200 rows to the configured service. Table answers are not cached.
+- Optionally set `LLM_FALLBACK_MODEL` to try one other model at the **same endpoint** on HTTP 429. Timeouts and other errors do not trigger another request. Check the model shown with the result.
+
+Remove the `LLM_*` settings and restart the app to restore Gemini. Run `python -m unittest test_llm_client` for offline checks.
+
 ## Using the App
 
 EMUSE offers flexible search methods and parameters to help you find the most relevant astronomical objects in the EMU survey.
