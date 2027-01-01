@@ -19,6 +19,8 @@ import uuid
 import warnings
 
 
+from llm_client import InferenceError, configured_route, generate
+
 import boto3
 
 import gdown
@@ -82,59 +84,10 @@ def normalize_query(query: str) -> str:
             return SYNONYM_MAP[key]
     return q if q else query
 
-# ================================
-# 🤖 🔹 GEMINI API INTEGRATION (GOOGLE GENERATIVE AI)
-# ================================
-# 🔹 GEMINI QUERY EXPANSION
-# ================================
 
-try:
-    import google.generativeai as genai
-    GEMINI_IMPORT_OK = True
-except Exception:
-    genai = None
-    GEMINI_IMPORT_OK = False
-
-def gemini_generate_content(prompt: str, api_key: str):
-    resolved_key = (api_key or "").strip() or os.getenv("GOOGLE_API_KEY", "").strip()
-    if not resolved_key:
-        raise RuntimeError("No Gemini API key found. Provide it in the sidebar or set GOOGLE_API_KEY.")
-    try:
-        url = (
-            "https://generativelanguage.googleapis.com/v1beta/models/"
-            f"gemini-2.5-flash:generateContent?key={resolved_key}"
-        )
-        payload = {
-            "contents": [
-                {
-                    "parts": [{"text": prompt}],
-                }
-            ]
-        }
-        req = urllib.request.Request(
-            url=url,
-            data=json.dumps(payload).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
-        with urllib.request.urlopen(req, timeout=30) as resp:
-            body = resp.read().decode("utf-8")
-        data = json.loads(body)
-        candidates = data.get("candidates", [])
-        if not candidates:
-            raise RuntimeError(f"No candidates in Gemini response: {data}")
-        parts = candidates[0].get("content", {}).get("parts", [])
-        if not parts or "text" not in parts[0]:
-            raise RuntimeError(f"Missing text in Gemini response: {data}")
-        return parts[0]["text"]
-    except Exception as e:
-        raise RuntimeError(f"Gemini API call failed: {e}") from e
-
-def expand_query_gemini(user_query: str, api_key: str):
-    """
-    Expand user query into multiple descriptive phrases using Gemini.
-    Falls back safely if API fails.
-    """
+@st.cache_data(show_spinner=False, max_entries=512, ttl=3600)
+def cached_expand_query(user_query, api_key, route):
+    """Cache successful expansions only, scoped to the model and API root."""
     prompt = f"""
 You are an expert in radio astronomy.
 Expand the following query into 3–5 short descriptive search phrases
@@ -147,38 +100,20 @@ Rules:
 Return ONLY a Python list of strings.
 Query: "{user_query}"
 """
-    try:
-        response = gemini_generate_content(prompt, api_key=api_key)
-        text = str(response).strip()
-
-        # Gemini may return markdown/code-fenced content; extract list robustly.
-        cleaned = text.replace("```python", "```").replace("```json", "```").strip()
-        if cleaned.startswith("```") and cleaned.endswith("```"):
-            cleaned = cleaned[3:-3].strip()
-
-        parsed = None
+    response, model = generate(prompt, route, api_key)
+    text = response.strip()
+    start, end = text.find("["), text.rfind("]")
+    if 0 <= start < end:
         try:
-            parsed = ast.literal_eval(cleaned)
-        except Exception:
-            # Try to recover by slicing only the first bracketed list.
-            lb = cleaned.find("[")
-            rb = cleaned.rfind("]")
-            if lb != -1 and rb != -1 and rb > lb:
-                snippet = cleaned[lb:rb + 1]
-                parsed = ast.literal_eval(snippet)
-
+            parsed = ast.literal_eval(text[start:end + 1])
+        except (ValueError, SyntaxError):
+            parsed = None
         if isinstance(parsed, list):
-            expanded = [str(x).strip() for x in parsed if str(x).strip()]
+            expanded = [item.strip() for item in parsed if isinstance(item, str) and item.strip()]
             if expanded:
-                return expanded[:5], True, "Gemini expansion used successfully."
-    except Exception as e:
-        return [user_query], False, f"Gemini failed: {e}"
-    return [user_query], False, f"Gemini returned an unexpected response format: {text[:200]}"
+                return expanded[:5], model
+    raise InferenceError("The response did not contain a list of search phrases.")
 
-# ⚡ 🔹 CACHE (IMPORTANT for free-tier limits)
-@st.cache_data(show_spinner=False)
-def cached_expand_query(query, api_key):
-    return expand_query_gemini(query, api_key)
 
 # 🧠 🔹 QUERY PIPELINE (CORE FUNCTION)
 def build_text_query(
@@ -203,23 +138,20 @@ def build_text_query(
         use_llm = False
 
     # ---- Step 3: expand ----
-    llm_status = "Gemini expansion disabled."
     llm_used = False
+    expanded = [normalized]
+    llm_status = "Query expansion disabled."
     if use_llm and use_gemini_llm:
-        expanded, llm_used, llm_status = cached_expand_query(normalized, gemini_api_key)
-        if not llm_used:
-            llm_status = (
-                "Gemini API key not provided or wrong. "
-                "Using SYNONYM_MAP fallback for query interpretation. "
-                "You can get a free Gemini API key from https://aistudio.google.com/ "
-                "for better text-query interpretations."
-            )
-        if force_gemini and not llm_used:
-            raise RuntimeError(f"Force Gemini is enabled but expansion failed. {llm_status}")
-    else:
-        expanded = [normalized]
-        if len(search_for) < 4:
-            llm_status = "Gemini skipped because query is too short."
+        try:
+            expanded, model_used = cached_expand_query(normalized, gemini_api_key, configured_route())
+            llm_status = f"Expanded with {model_used}."
+            llm_used = True
+        except InferenceError as exc:
+            llm_status = f"{exc} Using local synonyms."
+            if force_gemini:
+                raise
+    elif not use_llm:
+        llm_status = "Skipped expansion for a short query."
 
     def _clean_phrase(s: str) -> str:
         s = re.sub(r"\s+", " ", str(s).strip())
@@ -244,14 +176,15 @@ def build_text_query(
 
     return expanded, llm_used, llm_status
 
-# -------------- MODIFIED Gemini Table Assistant (ENTER key to ask) --------------
+# -------------- MODIFIED Table Assistant (ENTER key to ask) --------------
 
-def render_gemini_table_assistant(table_df, api_key):
-    """Interactive Gemini Q&A on the current result table with memory; submit with Enter key."""
+def render_table_assistant(table_df, api_key):
+    """Interactive Q&A on the current result table with memory; submit with Enter key."""
     if table_df is None or table_df.empty:
         return
 
-    table_signature = f"{len(table_df)}::{','.join(table_df.columns)}::{table_df.head(5).to_csv(index=False)}"
+    route = configured_route(table=True)
+    table_signature = f"{route}::{len(table_df)}::{','.join(table_df.columns)}::{table_df.head(5).to_csv(index=False)}"
     if st.session_state.get("table_chat_signature") != table_signature:
         st.session_state.table_chat_signature = table_signature
         st.session_state.table_chat_messages = []
@@ -260,7 +193,7 @@ def render_gemini_table_assistant(table_df, api_key):
     if not st.session_state.get("table_assistant_open", False):
         return
 
-    st.markdown("### Ask Gemini about this table")
+    st.markdown("### Ask about this table")
     st.caption(
         "Ask about any source (RA/Dec), host details, trends, or follow-up targets. "
         "Conversation context is remembered."
@@ -269,7 +202,9 @@ def render_gemini_table_assistant(table_df, api_key):
     chat_messages = st.session_state.get("table_chat_messages", [])
     if chat_messages:
         for msg in chat_messages[-10:]:
-            role_label = "You" if msg["role"] == "user" else "Gemini"
+            role_label = "You" if msg["role"] == "user" else "Assistant"
+            if msg.get("model"):
+                role_label += f" ({msg['model']})"
             st.markdown(f"**{role_label}:** {msg['content']}")
 
     # Helper: get or set a counter to force widget refresh
@@ -283,7 +218,7 @@ def render_gemini_table_assistant(table_df, api_key):
         st.rerun()
 
     chat_input_key = f"table_chat_user_input_{st.session_state.table_chat_input_refresh_counter}"
-    # New: st.text_input with on_change triggers Gemini query. Submit with Enter.
+    # New: st.text_input with on_change triggers a query. Submit with Enter.
     user_question = st.text_input(
         "Ask a question about this table",
         key=chat_input_key,
@@ -291,10 +226,10 @@ def render_gemini_table_assistant(table_df, api_key):
         label_visibility="visible",
     )
 
-    # We want to "ask Gemini" whenever user enters a non-empty question and submits with Enter.
+    # We want to "ask the assistant" whenever user enters a non-empty question and submits with Enter.
     if user_question is not None and user_question.strip() != "":
         # Avoid firing on every rerun: only when st.text_input is "fresh" (i.e. changed)
-        # We'll use a cache of last question to avoid asking Gemini multiple times per rerun
+        # We'll use a cache of last question to avoid asking the model multiple times per rerun
         last_asked_key = f"table_last_asked_{chat_input_key}"
         if st.session_state.get(last_asked_key, None) != user_question:
             # Save to session that we are processing this question
@@ -316,26 +251,21 @@ def render_gemini_table_assistant(table_df, api_key):
                 f"USER QUESTION:\n{question}\n"
             )
 
-            with st.spinner("Gemini is analyzing the table..."):
+            with st.spinner("Analyzing the table..."):
                 try:
-                    answer = gemini_generate_content(prompt, api_key)
+                    answer, model_used = generate(prompt, route, api_key)
                     answer_text = str(answer).strip()
                     st.session_state.table_chat_messages = chat_messages + [
                         {"role": "user", "content": question},
-                        {"role": "assistant", "content": answer_text},
+                        {"role": "assistant", "content": answer_text, "model": model_used},
                     ]
                     # Force rerun with updated messages AND clear text_input.
                     st.session_state.table_chat_input_refresh_counter += 1
                     st.rerun()
-                except Exception:
-                    st.warning(
-                        "Gemini API key not provided or wrong. Using table view only. "
-                        "Get a free Gemini API key from https://aistudio.google.com/."
-                    )
-                    # Clean input field after warning (to let user try again)
+                except InferenceError as exc:
+                    st.warning(f"{exc} The table is still available.")
                     st.session_state.table_chat_input_refresh_counter += 1
-                    st.rerun()
-    # End MODIFIED Gemini Table Assistant
+
 
 # Set page configuration
 st.set_page_config(
@@ -360,7 +290,7 @@ st.markdown("""
     .stSlider>div>div>div>div {
         background-color: dark;
     }
-    /* Custom horizontal separator between Gemini Table Assistant and cutout section */
+    /* Custom horizontal separator between Table Assistant and cutout section */
     .styled-divider {
         border-top: 2px solid #5D6D7E;
         margin: 3rem 0 2rem 0;
@@ -438,28 +368,23 @@ _top_n_default = min(200, _top_n_max)
 top_n = st.sidebar.slider("Number of top results to display", 1, _top_n_max, _top_n_default)
 use_gemini_llm = False
 gemini_api_key = ""
-if "gemini_api_key_saved" not in st.session_state:
-    st.session_state.gemini_api_key_saved = ""
+route = configured_route()
+table_route = configured_route(table=True)
 st.sidebar.markdown("---")
-st.sidebar.subheader("Gemini Settings")
+st.sidebar.subheader("Assistant settings")
 if input_option == "Text":
-    use_gemini_llm = st.sidebar.checkbox("Use Gemini", value=True)
-#else:
-#    st.sidebar.caption("Image search does not require Gemini.")
-#    st.sidebar.caption("Gemini is used for table Q&A assistant only.")
-gemini_api_key_input = st.sidebar.text_input(
-    "Gemini API key",
-    value=st.session_state.get("gemini_api_key_saved", ""),
-    type="password",
-    key="gemini_api_key_input",
-    help="Needed for Gemini-powered interpretation and table assistant. Get a free key at https://aistudio.google.com/",
-)
-if gemini_api_key_input.strip():
-    st.session_state.gemini_api_key_saved = gemini_api_key_input.strip()
-gemini_api_key = st.session_state.get("gemini_api_key_saved", "")
-if gemini_api_key:
-    st.sidebar.caption("Gemini API key saved for this session.")
-
+    use_gemini_llm = st.sidebar.checkbox("Expand text queries", value=True)
+st.sidebar.caption(f"Expansion: {route.model} · Table: {table_route.model}")
+if route.provider == "gemini":
+    gemini_api_key = st.sidebar.text_input(
+        "Gemini API key", type="password", key="gemini_api_key_input",
+        help="Leave blank to use the server's GOOGLE_API_KEY.",
+    )
+else:
+    st.sidebar.caption(f"Chat Completions service: {route.host}")
+    if route.fallback:
+        st.sidebar.caption(f"Alternate model after a rate limit: {route.fallback}")
+st.sidebar.caption("Table questions send up to 200 rows and recent chat to the configured service.")
 st.sidebar.markdown("---")
 with st.sidebar.expander("ℹ️ How to Use EMUSE"):
     st.markdown("""
@@ -468,7 +393,7 @@ with st.sidebar.expander("ℹ️ How to Use EMUSE"):
     #### 🔤 Text Search
     - Select **Text** from the input type options
     - Enter a description of the object (e.g. *"A bent tailed radio galaxy"*)
-    - Optionally enable **Gemini** to expand and interpret your query
+    - Optionally enable **query expansion** to expand and interpret your query
     - Review the interpreted queries, tick the ones to use, or enter custom ones
     - Click **Search**
 
@@ -499,7 +424,7 @@ with st.sidebar.expander("ℹ️ How to Use EMUSE"):
 
     - **⬇ Download Table** — saves the visible results as a CSV
     - **🖼 Generate Cutout** — opens the cutout workflow for a selected source
-    - **🤖 Gemini Assistant** — chat with Gemini about the result table
+    - **🤖 Table Assistant** — ask questions about the result table
 
     ---
     ### Cutout Generation
@@ -1921,7 +1846,7 @@ if input_option == "Text":
     interpreted_queries = st.session_state.get("interpreted_queries", [])
     if interpreted_queries:
         with st.expander("🔍 Interpreted query", expanded=True):
-            st.write(f"Gemini used: {'Yes' if st.session_state.get('gemini_used', False) else 'No'}")
+            st.write(f"Model expansion used: {'Yes' if st.session_state.get('gemini_used', False) else 'No'}")
             st.caption(st.session_state.get("gemini_status", ""))
             st.write("Tick and edit queries in one place:")
 
@@ -2082,10 +2007,10 @@ if sb_ra_dec is not None and filtered_probs is not None and show_search_results:
                 st.session_state.emu_images_source.get("available")
             )
     with _col_gem:
-        if st.button("🤖 Gemini Assistant", use_container_width=True, key="open_table_assistant_btn"):
+        if st.button("🤖 Table Assistant", use_container_width=True, key="open_table_assistant_btn"):
             st.session_state.table_assistant_open = True
 
-    render_gemini_table_assistant(df_cleaned, gemini_api_key)
+    render_table_assistant(df_cleaned, gemini_api_key)
 
     # --- Nice horizontal divider before cutouts section ---
     st.markdown('<div class="styled-divider"></div>', unsafe_allow_html=True)
@@ -2125,10 +2050,10 @@ else:
                     st.session_state.emu_images_source.get("available")
                 )
         with _col_gem2:
-            if st.button("🤖 Gemini Assistant", use_container_width=True, key="open_table_assistant_btn2"):
+            if st.button("🤖 Table Assistant", use_container_width=True, key="open_table_assistant_btn2"):
                 st.session_state.table_assistant_open = True
 
-        render_gemini_table_assistant(df_cleaned.head(top_n), gemini_api_key)
+        render_table_assistant(df_cleaned.head(top_n), gemini_api_key)
 
         # --- Nice horizontal divider before cutouts section ---
         st.markdown('<div class="styled-divider"></div>', unsafe_allow_html=True)
